@@ -11,6 +11,8 @@
 - 缺块可补传；摘要不符 **拒绝发布** 并提示重新创建任务
 - 多进程并发上传/提交、磁盘写失败、进程重启均不会发布残缺文件或产生两份成品
 - 已发布的包重启后仍可下载
+- **交接核验**：每次下载前重新核对成品的登记大小与 SHA-256，匹配才直接下载；成品损坏（哪怕只错一个字节）时自动用存档分块逐块核验并重建，重建整包也匹配登记摘要才原子恢复下载
+- 分块缺失/损坏或恢复写盘失败时返回 **503 无法交接说明页**（浏览器为中文 HTML、API 为 JSON），**绝不返回错误字节**，任务、分块与其他成品保持原状
 
 ## 快速开始
 
@@ -41,7 +43,7 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 | GET | `/api/tasks/{id}` | 任务详情：`received_chunks` / `missing_chunks` / `state` |
 | PUT | `/api/tasks/{id}/chunks/{i}` | 上传第 i 块（1 MiB，最后一块按实际大小）。同内容重传返回 `deduplicated:true`；异内容 409 |
 | POST | `/api/tasks/{id}/finalize` | 核对分块+大小+摘要，通过则发布；缺块返回 409+`missing_chunks`；摘要不符标记 `failed` |
-| GET | `/api/tasks/{id}/download` | 下载已发布的包（未发布返回 409） |
+| GET | `/api/tasks/{id}/download` | 下载已发布的包（未发布返回 409）。下载前核验登记大小+SHA-256；成品损坏则用存档分块自愈；分块损坏/缺失或写盘失败返回 503 说明，不返回错误字节。支持 Range 续传 |
 
 任务状态机：`uploading` → `published`（终态）/ `failed`（终态，摘要不符）。
 
@@ -52,6 +54,8 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 - **多进程互斥**：finalize 用 per-task `flock` 串行化；SQLite WAL + busy_timeout 处理并发写。两个进程同时提交，只会有一个完成校验-改名-置态，另一个读到已发布直接返回。
 - **崩溃恢复**：状态全在 SQLite（synchronous=FULL）与磁盘。重启后已收分块保留；DB 有记录但文件丢失的块（INSERT 后、改名前崩溃）在 finalize 时被发现并允许补传。
 - **磁盘写失败**：改名失败即回滚 DB 记录并返回 500，任务保持 `uploading`，不会产生半成品。
+- **下载核验与自愈**：下载路径在 per-task `flock` 下先对成品流式重算大小+SHA-256，匹配才开放下载；不匹配则从存档分块逐块哈希核验、拼装到临时文件并对整包再核验，通过后才 `os.replace` 原子恢复。分块缺失/损坏、整包摘要不符或恢复写盘失败均抛 `RecoveryError` → 503（浏览器 HTML 说明 / 客户端 JSON），不输出任何成品字节；损坏成品、任务状态与其他任务成品一律不动。
+- **并发交接**：两个进程同时下载同一损坏成品时，flock 让自愈只发生一次，其余请求等待后直接拿到已恢复文件；某进程恢复写盘失败只返回 503，不会覆盖另一进程已 `os.replace` 修复的成品。响应在锁内打开并固定已核验的 inode（经 `/proc/self/fd` 提供给 FileResponse），下载途中路径被原子替换也不影响本次响应的字节。
 
 ## 测试
 
@@ -59,8 +63,8 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 .venv/bin/python -m pytest tests/ -v
 ```
 
-- `tests/test_app.py`（14 项）：完整流程、续传、幂等去重、异内容拒绝、缺块补传、摘要拒绝、磁盘失败注入（chunk 上传 / finalize 两条路径）、重启恢复、空文件、参数校验。
-- `tests/test_live.py`（3 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重。
+- `tests/test_app.py`（23 项）：完整流程、续传、幂等去重、异内容拒绝、缺块补传、摘要拒绝、磁盘失败注入（chunk 上传 / finalize 两条路径）、重启恢复、空文件、参数校验，以及成品单字节损坏自愈、成品丢失重建、分块损坏/缺失无法交接（HTML+JSON）、恢复写盘失败隔离、Range 续传、跨进程失败恢复不覆盖已修复成品。
+- `tests/test_live.py`（6 项）：两个 uvicorn 进程并发上传/并发提交同一任务、kill -9 后重启续传、已发布包重启后可下载、跨进程同块并发去重、损坏成品并发下载全部自愈且只有一份成品、分块损坏并发 503 后修复再自愈、下载途中原子替换成品仍返回已核验 inode。
 
 ## 数据布局（`DATA_DIR`）
 
@@ -68,6 +72,6 @@ DATA_DIR=data .venv/bin/uvicorn app.main:app --port 8000
 uploader.db        SQLite（WAL）
 chunks/<task>/     已收分块
 published/<task>   校验通过后的成品（原子改名出现）
-tmp/               临时文件（启动时清理超过 1 小时的残留）
+tmp/               临时文件（启动时清理超过 1 小时的残留；.heal-* 为下载自愈拼装文件）
 locks/             per-task flock 文件
 ```

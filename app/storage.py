@@ -80,7 +80,7 @@ class Storage:
         that a concurrently running process is about to rename.
         """
         now = time.time()
-        for pattern in (".tmp-*", ".pub-*"):
+        for pattern in (".tmp-*", ".pub-*", ".heal-*"):
             for p in self.tmp_dir.glob(pattern):
                 try:
                     if now - p.stat().st_mtime > max_age_sec:
